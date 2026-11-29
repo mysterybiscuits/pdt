@@ -119,6 +119,9 @@ td.r,th.r{text-align:right}
 tr.pending td{color:var(--muted)}
 tr.stoprow td{color:var(--stop);font-size:13px}
 tr.live td:first-child::after{content:" ●";color:var(--go);font-size:10px;vertical-align:middle}
+td.late{color:var(--stop);font-weight:600} td.early{color:var(--go);font-weight:600}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+@media (max-width:480px){.trio{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.trio .field:first-child{grid-column:1/-1}}
 .play{display:block;font-size:12px;color:var(--muted)}
 .tag{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 4px;margin-left:4px;vertical-align:middle}
 
@@ -213,6 +216,10 @@ pre{margin:0;font-family:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
     </div>
     <div class="side">
       <div class="totals" id="r-totals"></div>
+      <div class="card log" id="r-schedcard">
+        <h2>Scheduled vs actual</h2>
+        <div class="tablewrap" id="r-sched"></div>
+      </div>
       <div class="card log">
         <h2>Times</h2>
         <div class="tablewrap" id="r-log"></div>
@@ -264,17 +271,20 @@ const clone=o=>JSON.parse(JSON.stringify(o));
 const KEY="prompt-desk-timer-v1";
 const MIN=60000;
 
-function freshRun(){return {structure:null,idx:0,segs:[],stops:[],date:null,upPlanned:null,done:false};}
+function freshRun(){return {structure:null,idx:0,segs:[],stops:[],clear:{},date:null,upPlanned:null,done:false};}
 function exampleEntry(){
   const d=new Date(2026,10,20,19,31,5).getTime(), s=1000;
   const a1e=d+61*MIN+35*s, ie=a1e+20*MIN+30*s, a2e=ie+54*MIN+52*s;
-  return {id:"example",showName:"The Seagull (example)",date:d,upPlanned:"19:30",
+  return {id:"example",showName:"The Seagull (example)",date:new Date(2026,10,20,18,46,30).getTime(),upPlanned:"19:30",
+    houseOn:true,clearOn:true,houseMins:45,clearMins:1,
+    house:new Date(2026,10,20,18,46,30).getTime(),
+    clear:{0:new Date(2026,10,20,19,30,12).getTime(),2:ie-38*s},
     structure:[{type:"act",name:"Act 1"},{type:"interval",name:"Interval",planned:20},{type:"act",name:"Act 2"}],
     segs:[{start:d,end:a1e},{start:a1e,end:ie},{start:ie,end:a2e}],
     stops:[{seg:2,start:ie+17*MIN+2*s,end:ie+20*MIN+30*s}]};
 }
 function defaults(){return {
-  config:{showName:"Untitled show",upTime:"19:30",
+  config:{showName:"Untitled show",upTime:"19:30",houseMins:45,clearMins:1,houseOn:true,clearOn:true,
     segments:[{type:"act",name:"Act 1"},{type:"interval",name:"Interval",planned:20},{type:"act",name:"Act 2"}],
     calls:[{name:"The half",mins:35},{name:"The quarter",mins:20},{name:"The five",mins:10},{name:"Beginners",mins:5}],
     intervalCalls:[{name:"Five minutes",mins:5},{name:"Beginners",mins:2}],
@@ -285,6 +295,7 @@ let S=null;
 try{S=JSON.parse(localStorage.getItem(KEY));}catch(e){}
 if(!S||!S.config||!S.run){S=defaults();}
 S.undo=S.undo||[]; S.history=S.history||[];
+S.config=Object.assign(defaults().config,S.config); S.run.clear=S.run.clear||{};
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}}
 
 /* ---------- time helpers ---------- */
@@ -298,12 +309,53 @@ function fmtD(ms,round){return round?durRound(ms):dur(ms);}
 function human(ms){let t=Math.round(Math.abs(ms)/1000);const h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=t%60;return (h?h+"h ":"")+(h||m?m+"m ":"")+pad(s)+"s";}
 function lateText(ms){if(ms==null)return null;if(Math.abs(ms)<30000)return "on time";return human(ms)+(ms>0?" late":" early");}
 function upTs(base,up){if(!up||!/^\d{1,2}:\d{2}/.test(up))return null;const [h,m]=up.split(":").map(Number);const d=new Date(base);d.setHours(h,m,0,0);return d.getTime();}
+function fmtT(ts){return new Date(ts).getSeconds()?clock(ts):hm(ts);}
+function devShort(ms){if(Math.abs(ms)<30000)return {t:"on time",c:""};return {t:(ms>0?"+":"−")+durBig(Math.abs(ms)),c:ms>0?"late":"early"};}
 function dateStr(ts){return new Date(ts).toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric"});}
 
 /* ---------- model ---------- */
 const struct=()=>S.run.structure||S.config.segments;
 function openStop(){return S.run.stops.find(x=>x.end==null);}
 function isPreshow(){const R=S.run;return !R.structure||(R.idx===0&&!(R.segs[0]&&R.segs[0].start!=null));}
+function opts(){const R=S.run,c=S.config;
+  if(R.structure)return {houseOn:!!R.houseOn,clearOn:!!R.clearOn,houseMins:Number(R.houseMins)||0,clearMins:Number(R.clearMins)||0};
+  return {houseOn:!!c.houseOn,clearOn:!!c.clearOn,houseMins:Number(c.houseMins)||0,clearMins:Number(c.clearMins)||0};}
+/* what the main cue button does next */
+function step(){
+  const R=S.run,st=struct(),i=R.idx,seg=st[i],rec=R.segs[i]||{},o=opts(),cl=R.clear||{};
+  if(R.done||!seg)return {kind:"done"};
+  if(rec.start==null){
+    if(isPreshow()&&o.houseOn&&R.house==null)return {kind:"house",i};
+    if(seg.type==="act"){if(o.clearOn&&cl[i]==null)return {kind:"clear",i};return {kind:"up",i};}
+    return {kind:"startint",i};
+  }
+  if(seg.type==="act")return {kind:"down",i};
+  const n=i+1;
+  if(st[n]&&st[n].type==="act"&&o.clearOn&&cl[n]==null)return {kind:"clear",i:n};
+  return {kind:"endint",i};
+}
+/* scheduled vs actual for house open, clearances and act ups */
+function schedule(e,now){
+  const rows=[],up=upTs(e.date??now,e.upPlanned),cl=e.clear||{};
+  const first=e.structure.findIndex(s=>s.type==="act");
+  if(e.houseOn)rows.push({label:"House open",sched:up!=null?up-(Number(e.houseMins)||0)*MIN:null,actual:e.house});
+  e.structure.forEach((seg,i)=>{
+    if(seg.type!=="act")return;
+    let su=null;
+    if(i===first)su=up;
+    else{const p=e.structure[i-1],pr=e.segs[i-1];if(p&&p.type==="interval"&&pr&&pr.start!=null&&p.planned)su=pr.start+p.planned*MIN;}
+    if(e.clearOn)rows.push({label:seg.name+" clearance",sched:su!=null?su-(Number(e.clearMins)||0)*MIN:null,actual:cl[i]});
+    rows.push({label:seg.name+" up",sched:su,actual:e.segs[i]?e.segs[i].start:null});
+  });
+  return rows;
+}
+function preshowCalls(up){
+  const o=opts();
+  const list=S.config.calls.map(c=>({name:c.name,mins:Number(c.mins)||0}));
+  if(o.houseOn)list.push({name:"House open",mins:o.houseMins,key:"house"});
+  if(o.clearOn)list.push({name:"Clearance",mins:o.clearMins,key:"clear"});
+  return list.map(c=>Object.assign(c,{at:up-c.mins*MIN})).sort((a,b)=>a.at-b.at);
+}
 
 function calc(e,now){
   const rows=[];let firstAct=null,lastActEnd=null,playing=0,intervals=0;
@@ -323,12 +375,18 @@ function calc(e,now){
 }
 
 function report(e,round){
-  const c=calc(Object.assign({},e,{done:true}),Date.now());
+  const now=Date.now();
+  const c=calc(Object.assign({},e,{done:true}),now);
+  const sch=schedule(e,now).filter(r=>r.actual!=null);
   const L=[];
   L.push(e.showName+" · "+dateStr(e.date));
-  if(e.upPlanned)L.push("Planned up "+e.upPlanned+(c.late!=null?" · went up "+lateText(c.late):""));
+  const w=Math.max(15,...e.structure.map(s=>s.name.length+3),...sch.map(r=>r.label.length+2));
+  if(sch.length){
+    L.push("");
+    L.push("".padEnd(w)+"Scheduled".padEnd(12)+"Actual");
+    sch.forEach(r=>L.push(r.label.padEnd(w)+(r.sched!=null?fmtT(r.sched):"—").padEnd(12)+(r.actual===0?"skipped":clock(r.actual)).padEnd(12)+(r.actual&&r.sched!=null?lateText(r.actual-r.sched):"")));
+  }else if(e.upPlanned)L.push("Planned up "+e.upPlanned+(c.late!=null?" · went up "+lateText(c.late):""));
   L.push("");
-  const w=Math.max(15,...e.structure.map(s=>s.name.length+3));
   c.rows.forEach(r=>{
     if(r.start==null)return;
     let line=r.seg.name.padEnd(w)+clock(r.start)+" – "+(r.end?clock(r.end):"--:--:--")+"   "+fmtD(r.dur,round);
@@ -344,31 +402,47 @@ function report(e,round){
   if(round)L.push("","Durations rounded to the nearest minute.");
   return L.join("\n");
 }
-function currentEntry(){const R=S.run;return {showName:S.config.showName,date:R.date??Date.now(),upPlanned:R.upPlanned??S.config.upTime,structure:struct(),segs:R.segs,stops:R.stops,done:R.done};}
+function currentEntry(){const R=S.run;return Object.assign({showName:S.config.showName,date:R.date??Date.now(),upPlanned:R.upPlanned??S.config.upTime,structure:struct(),segs:R.segs,stops:R.stops,done:R.done,house:R.house,clear:R.clear||{}},opts());}
 
 function pushUndo(){S.undo.push(clone(S.run));if(S.undo.length>60)S.undo.shift();}
 
 function cueLabel(){
-  const R=S.run,st=struct(),i=R.idx,seg=st[i],rec=R.segs[i]||{};
-  if(!seg)return "Curtain up";
-  if(rec.start==null)return seg.type==="act"?seg.name+" up":"Start "+seg.name;
-  if(seg.type==="act")return seg.name+" down";
-  return st[i+1]?st[i+1].name+" up":"End "+seg.name;
+  const s=step(),st=struct();
+  switch(s.kind){
+    case "house":return "House open";
+    case "clear":return "Clearance · "+st[s.i].name;
+    case "up":return st[s.i].name+" up";
+    case "startint":return "Start "+st[s.i].name;
+    case "down":return st[s.i].name+" down";
+    case "endint":return st[s.i+1]?st[s.i+1].name+" up":"End "+st[s.i].name;
+  }
+  return "";
 }
-function cueKind(){const R=S.run,st=struct(),i=R.idx,seg=st[i],rec=R.segs[i]||{};
-  if(!seg)return "";
-  if(rec.start==null&&seg.type==="act")return "go";
-  if(rec.start!=null&&seg.type==="interval"&&st[i+1]&&st[i+1].type==="act")return "go";
+function cueKind(){const s=step(),st=struct();
+  if(s.kind==="up")return "go";
+  if(s.kind==="endint"&&st[s.i+1]&&st[s.i+1].type==="act")return "go";
   return "";}
 
+function ensureRun(now){
+  const R=S.run,c=S.config;
+  if(R.structure)return;
+  R.structure=clone(c.segments);R.date=now;R.upPlanned=c.upTime;R.clear=R.clear||{};
+  R.houseOn=!!c.houseOn;R.clearOn=!!c.clearOn;R.houseMins=Number(c.houseMins)||0;R.clearMins=Number(c.clearMins)||0;
+}
+function skip(){
+  const s=step();if(s.kind!=="house"&&s.kind!=="clear")return;
+  const now=Date.now();pushUndo();ensureRun(now);
+  if(s.kind==="house")S.run.house=0;else S.run.clear[s.i]=0;
+  save();renderControls();tick();wake();
+}
 function cue(){
-  const now=Date.now();pushUndo();
-  const R=S.run;
-  if(!R.structure){R.structure=clone(S.config.segments);R.date=now;R.upPlanned=S.config.upTime;}
-  const st=R.structure,i=R.idx;
-  if(!st.length){return;}
-  R.segs[i]=R.segs[i]||{};
-  if(R.segs[i].start==null){R.segs[i].start=now;}
+  const now=Date.now();const s=step();
+  if(s.kind==="done"||!S.config.segments.length&&!S.run.structure)return;
+  pushUndo();ensureRun(now);
+  const R=S.run,st=R.structure,i=R.idx;
+  if(s.kind==="house"){R.house=now;}
+  else if(s.kind==="clear"){R.clear[s.i]=now;}
+  else if(s.kind==="up"||s.kind==="startint"){R.segs[i]=R.segs[i]||{};R.segs[i].start=now;}
   else{
     R.segs[i].end=now;
     const o=openStop();if(o)o.end=now;
@@ -397,6 +471,12 @@ function beep(force){
     os.connect(g).connect(actx.destination);os.start(t+o);os.stop(t+o+.22);});
 }
 const fired=new Set();let bannerT=null;
+function intervalCallList(i){
+  const st=struct(),o=opts();
+  const list=S.config.intervalCalls.map(c=>({name:c.name,mins:Number(c.mins)||0}));
+  if(o.clearOn&&st[i+1]&&st[i+1].type==="act")list.push({name:"Clearance",mins:o.clearMins,key:"clear"});
+  return list.sort((a,b)=>b.mins-a.mins);
+}
 function alertCall(text){
   $("#cb-text").textContent=text;$("#callbanner").hidden=false;beep();
   clearTimeout(bannerT);bannerT=setTimeout(()=>{$("#callbanner").hidden=true;},90000);
@@ -404,14 +484,14 @@ function alertCall(text){
 function checkCalls(now){
   const R=S.run;
   if(isPreshow()){
-    const up=upTs(now,S.config.upTime);if(up==null)return;
-    S.config.calls.forEach(cl=>{const at=up-(Number(cl.mins)||0)*MIN;const key="p|"+up+"|"+cl.name+"|"+cl.mins;
-      if(now>=at&&now-at<15000&&!fired.has(key)){fired.add(key);alertCall(cl.name+" · "+hm(at));}});
+    const up=upTs(R.date??now,R.upPlanned??S.config.upTime);if(up==null)return;
+    preshowCalls(up).forEach(cl=>{const at=cl.at;const key="p|"+up+"|"+cl.name+"|"+cl.mins;
+      if(now>=at&&now-at<15000&&!fired.has(key)){fired.add(key);alertCall(cl.name+" · "+fmtT(at));}});
     return;
   }
   const st=struct(),seg=st[R.idx],rec=R.segs[R.idx]||{};
   if(!R.done&&seg&&seg.type==="interval"&&rec.start!=null&&rec.end==null&&seg.planned){
-    S.config.intervalCalls.forEach(cl=>{const at=rec.start+(seg.planned-(Number(cl.mins)||0))*MIN;const key="i|"+rec.start+"|"+cl.name+"|"+cl.mins;
+    intervalCallList(R.idx).forEach(cl=>{const at=rec.start+(seg.planned-(Number(cl.mins)||0))*MIN;const key="i|"+rec.start+"|"+cl.name+"|"+cl.mins;
       if(now>=at&&now-at<15000&&!fired.has(key)){fired.add(key);alertCall(cl.name+" · "+seg.name);}});
   }
 }
@@ -439,13 +519,14 @@ let armed=false,armT=null,discardArmed=false,discardT=null;
 
 function renderControls(){
   const R=S.run,st=struct(),i=R.idx,seg=st[i],rec=R.segs[i]||{};
-  let h="";
-  if(!R.done&&st.length){
+  let h="";const s=step();
+  if(s.kind!=="done"){
     h+=`<button id="cue" type="button" class="cue ${cueKind()} ${armed?"armed":""}">${armed?"Tap again: ":""}${esc(cueLabel())}</button>`;
   }
   const canStop=!!R.structure&&!R.done&&seg&&seg.type==="act"&&rec.start!=null&&rec.end==null;
   const stopOn=canStop&&!!openStop();
   h+=`<div class="row">`;
+  if(s.kind==="house"||s.kind==="clear")h+=`<button id="skip" type="button" class="btn ghost grow">Skip ${s.kind==="house"?"house open":"clearance"}</button>`;
   if(canStop)h+=`<button id="stopbtn" type="button" class="btn grow ${stopOn?"danger-on":"danger"}">${stopOn?"Resume after show stop":"Show stop"}</button>`;
   h+=`<button id="undo" type="button" class="btn ghost grow" ${S.undo.length?"":"disabled"}>Undo last cue</button></div>`;
   $("#r-controls").innerHTML=h;
@@ -461,10 +542,9 @@ function renderControls(){
   $("#showtitle").textContent=S.config.showName||"Untitled show";
 }
 
-function nextCall(now){
-  const up=upTs(now,S.config.upTime);if(up==null)return null;
-  const list=S.config.calls.map(c=>({name:c.name,at:up-(Number(c.mins)||0)*MIN})).filter(c=>c.at>now).sort((a,b)=>a.at-b.at);
-  return list[0]||null;
+function nextCall(now,up){
+  if(up==null)return null;
+  return preshowCalls(up).filter(c=>c.at>now)[0]||null;
 }
 
 function tick(){
@@ -479,24 +559,47 @@ function tick(){
     big=c.lastActEnd?clock(c.lastActEnd).slice(0,5):"--:--";
     sub="Came down at "+(c.lastActEnd?clock(c.lastActEnd):"—")+". Copy the times or save them to history.";
   }else if(isPreshow()){
+    const o=opts(),s=step(),cl=R.clear||{};
+    const up=upTs(R.date??now,e.upPlanned);
     eyebrow="Pre-show";
-    const up=upTs(now,S.config.upTime);
-    name=st.length?(st[0].name+" · planned up "+(S.config.upTime||"—")):"Add an act in Setup";
-    if(up!=null){const d=up-now;big=(d<0?"+":"")+durBig(Math.abs(d));tone=d<0?"warn":"";
-      const nc=nextCall(now);
-      sub=(d>=0?"until curtain up":"past the planned up time")+(nc?" · "+nc.name+" at "+hm(nc.at)+", in "+durBig(nc.at-now):"");}
+    name=st.length?(st[0].name+" · planned up "+(e.upPlanned||"—")):"Add an act in Setup";
+    if(up!=null){
+      const parts=[];
+      if(s.kind==="house"){
+        const at=up-o.houseMins*MIN,d=at-now;
+        name="House opens "+fmtT(at);big=(d<0?"+":"")+durBig(Math.abs(d));tone=d<0?"warn":"";
+        parts.push(d>=0?"until house open":"past the house open time","curtain up "+e.upPlanned);
+      }else{
+        const d=up-now;big=(d<0?"+":"")+durBig(Math.abs(d));tone=d<0?"warn":"";
+        if(R.house>0)eyebrow="House open";
+        if(s.kind==="up"&&cl[s.i]>0)eyebrow="Clearance given";
+        parts.push(d>=0?"until curtain up":"past the planned up time");
+        if(R.house>0)parts.push("house opened "+clock(R.house));
+        if(s.kind==="clear")parts.push("clearance due "+fmtT(up-o.clearMins*MIN));
+        else if(cl[s.i]>0)parts.push("clearance given "+clock(cl[s.i]));
+      }
+      const nc=nextCall(now,up);
+      if(nc&&!(s.kind==="house"&&nc.key==="house"))parts.push(nc.name+" at "+fmtT(nc.at)+", in "+durBig(nc.at-now));
+      sub=parts.join(" · ");
+    }
     else{big="--:--";sub="Set a curtain-up time in Setup to see the countdown.";}
   }else{
-    const i=R.idx,seg=st[i],rec=R.segs[i]||{};
+    const i=R.idx,seg=st[i],rec=R.segs[i]||{},o=opts(),cl=R.clear||{};
     if(rec.start==null){
-      tone="wait";eyebrow="Standing by";name=seg.name;
+      tone="wait";eyebrow=cl[i]>0?"Clearance given":"Standing by";name=seg.name;
       const prev=R.segs[i-1];big=durBig(now-((prev&&prev.end)||now));
-      sub="since "+(st[i-1]?st[i-1].name:"last cue")+" came down";
+      sub="since "+(st[i-1]?st[i-1].name:"last cue")+" came down"+(cl[i]>0?" · clearance given "+clock(cl[i]):"");
     }else if(seg.type==="interval"){
       eyebrow="Interval";name=seg.name;const el=now-rec.start,pl=(Number(seg.planned)||0)*MIN;
+      const n=i+1,nextAct=st[n]&&st[n].type==="act";
+      let cTxt="";
+      if(o.clearOn&&nextAct){
+        if(cl[n]>0){eyebrow="Interval · clearance given";cTxt=" · clearance given "+clock(cl[n]);}
+        else if(cl[n]==null&&pl)cTxt=" · clearance due "+fmtT(rec.start+pl-o.clearMins*MIN);
+      }
       if(pl){const rem=pl-el;tone=rem<0?"over":"ok";big=(rem<0?"+":"")+durBig(Math.abs(rem));
-        sub=(rem>=0?"remaining":"over")+" · "+durBig(el)+" elapsed of "+seg.planned+" min · started "+clock(rec.start);bar=Math.min(1,el/pl);}
-      else{tone="ok";big=durBig(el);sub="elapsed · started "+clock(rec.start);}
+        sub=(rem>=0?"remaining":"over")+" · "+durBig(el)+" elapsed of "+seg.planned+" min · started "+clock(rec.start)+cTxt;bar=Math.min(1,el/pl);}
+      else{tone="ok";big=durBig(el);sub="elapsed · started "+clock(rec.start)+cTxt;}
     }else{
       const o=openStop();const row=c.rows[i];
       if(o){tone="stop";eyebrow="Show stopped";name=seg.name;big=durBig(now-o.start);sub="stopped at "+clock(o.start)+" · act up at "+clock(rec.start);}
@@ -525,37 +628,62 @@ function tick(){
   });
   $("#r-log").innerHTML=st.length?`<table><thead><tr><th>Section</th><th>Up</th><th>Down</th><th class="r">Length</th></tr></thead><tbody>${rows}</tbody></table>`:`<p class="empty">No acts set up yet. Add them in Setup.</p>`;
 
+  // scheduled vs actual
+  const sch=schedule(e,now);
+  $("#r-schedcard").hidden=!sch.length;
+  $("#r-sched").innerHTML=sch.length?`<table><thead><tr><th>Event</th><th>Scheduled</th><th>Actual</th><th class="r">+/−</th></tr></thead><tbody>${sch.map(r=>{
+    const act=r.actual==null?"—":(r.actual===0?"skipped":clock(r.actual));
+    const dv=(r.actual&&r.sched!=null)?devShort(r.actual-r.sched):null;
+    return `<tr class="${r.actual==null?"pending":""}"><td>${esc(r.label)}</td><td>${r.sched!=null?fmtT(r.sched):"—"}</td><td>${act}</td><td class="r ${dv?dv.c:""}">${dv?dv.t:""}</td></tr>`;
+  }).join("")}</tbody></table>`:"";
+
   if(view()==="calls")renderCalls(now);
 }
 
 function renderCalls(now){
-  const up=upTs(now,S.config.upTime);
+  const R=S.run,cls0=R.clear||{};
+  const up=upTs(R.date??now,R.upPlanned??S.config.upTime);
   const ci=$("#calls-up");if(document.activeElement!==ci)ci.value=S.config.upTime||"";
   $("#calls-sound").checked=!!S.config.sound;
+  const firstAct=struct().findIndex(s=>s.type==="act");
+  const logged=k=>k==="house"?R.house:(k==="clear"?cls0[firstAct]:null);
   if(up==null){$("#c-list").innerHTML=`<p class="empty">Set a curtain-up time to see the calls.</p>`;}
   else{
-    const list=S.config.calls.map(c=>({name:c.name,mins:Number(c.mins)||0,at:up-(Number(c.mins)||0)*MIN})).sort((a,b)=>a.at-b.at);
+    const list=preshowCalls(up);
     list.push({name:"Curtain up",mins:0,at:up,upc:true});
     let nextMarked=false,h="";
-    list.forEach(c=>{const d=c.at-now;let cls="",txt;
-      if(d>0){txt="in "+durBig(d);if(!nextMarked){cls="next";nextMarked=true;}}
-      else if(d>-60000&&!c.upc){cls="now";txt="Call now";}
-      else{cls="past";txt=c.upc?"passed":"called";}
-      h+=`<div class="call ${cls} ${c.upc?"upc":""}"><span class="cn">${esc(c.name)}${c.upc?"":` <span class="muted" style="font-weight:400">· ${c.mins} min before</span>`}</span><span class="ct">${hm(c.at)}</span><span class="cd">${txt}</span></div>`;});
+    list.forEach(c=>{const d=c.at-now;let cls="",txt;const lg=c.key?logged(c.key):null;
+      if(lg>0){cls="past";txt=(c.key==="house"?"opened ":"given ")+clock(lg);}
+      else if(lg===0){cls="past";txt="skipped";}
+      else if(d>0){txt="in "+durBig(d);if(!nextMarked){cls="next";nextMarked=true;}}
+      else if(d>-60000&&!c.upc){cls="now";txt=c.key?"Due now":"Call now";}
+      else{cls=c.key?"":"past";txt=c.upc?"passed":(c.key?"overdue":"called");}
+      h+=`<div class="call ${cls} ${c.upc||c.key?"upc":""}"><span class="cn">${esc(c.name)}${c.upc?"":` <span class="muted" style="font-weight:400">· ${c.mins} min before</span>`}</span><span class="ct">${fmtT(c.at)}</span><span class="cd">${txt}</span></div>`;});
     $("#c-list").innerHTML=h;
   }
   // interval calls
-  const R=S.run,st=struct(),seg=st[R.idx],rec=R.segs[R.idx]||{};
+  const st=struct(),seg=st[R.idx],rec=R.segs[R.idx]||{};
   const live=!R.done&&seg&&seg.type==="interval"&&rec.start!=null&&rec.end==null&&seg.planned;
-  const ic=S.config.intervalCalls.slice().sort((a,b)=>b.mins-a.mins);
+  const ic=live?intervalCallList(R.idx):S.config.intervalCalls.map(c=>({name:c.name,mins:Number(c.mins)||0})).concat(opts().clearOn?[{name:"Clearance",mins:opts().clearMins,key:"clear"}]:[]).sort((a,b)=>b.mins-a.mins);
   $("#c-int").innerHTML=ic.length?ic.map(cl=>{
-    let right=`${cl.mins} min left`,cls="",clockTxt="—";
-    if(live){const at=rec.start+(seg.planned-(Number(cl.mins)||0))*MIN,d=at-now;clockTxt=hm(at);
-      if(d>0){right="in "+durBig(d);cls="next";}else if(d>-60000){right="Call now";cls="now";}else{right="called";cls="past";}}
-    return `<div class="call ${cls}"><span class="cn">${esc(cl.name)} <span class="muted" style="font-weight:400">· ${cl.mins} min left</span></span><span class="ct">${clockTxt}</span><span class="cd">${live?right:""}</span></div>`;
+    let right="",cls="",clockTxt="—";
+    if(live){const at=rec.start+(seg.planned-(Number(cl.mins)||0))*MIN,d=at-now;clockTxt=fmtT(at);
+      const lg=cl.key==="clear"?cls0[R.idx+1]:null;
+      if(lg>0){right="given "+clock(lg);cls="past";}
+      else if(lg===0){right="skipped";cls="past";}
+      else if(d>0){right="in "+durBig(d);cls="next";}else if(d>-60000){right=cl.key?"Due now":"Call now";cls="now";}else{right=cl.key?"overdue":"called";cls=cl.key?"":"past";}}
+    return `<div class="call ${cls} ${cl.key?"upc":""}"><span class="cn">${esc(cl.name)} <span class="muted" style="font-weight:400">· ${cl.mins} min left</span></span><span class="ct">${clockTxt}</span><span class="cd">${right}</span></div>`;
   }).join(""):`<p class="empty">No interval calls set up.</p>`;
 }
 
+function schedHint(){
+  const c=S.config,up=upTs(Date.now(),c.upTime);if(up==null)return "Set a curtain-up time to see the schedule.";
+  const p=[];
+  if(c.houseOn)p.push("House opens "+fmtT(up-(Number(c.houseMins)||0)*MIN));
+  if(c.clearOn)p.push("clearance "+fmtT(up-(Number(c.clearMins)||0)*MIN));
+  p.push("curtain up "+hm(up));
+  const t=p.join(" · ");return t.charAt(0).toUpperCase()+t.slice(1)+".";
+}
 function renderSetup(){
   const c=S.config;
   const segs=c.segments.map((s,i)=>`<div class="srow">
@@ -574,7 +702,14 @@ function renderSetup(){
       <div class="card stack">
         <h2>Show</h2>
         <div class="field"><label for="cfg-name">Show name</label><input type="text" id="cfg-name" data-f="showName" value="${esc(c.showName)}"></div>
-        <div class="field" style="max-width:180px"><label for="cfg-up">Planned curtain up</label><input type="time" id="cfg-up" data-f="upTime" value="${esc(c.upTime)}"></div>
+        <div class="trio">
+          <div class="field"><label for="cfg-up">Curtain up</label><input type="time" id="cfg-up" data-f="upTime" value="${esc(c.upTime)}"></div>
+          <div class="field"><label for="cfg-house">House open</label><label class="mins"><input type="number" id="cfg-house" min="0" step="1" inputmode="numeric" data-f="houseMins" value="${esc(c.houseMins)}"> min before</label></div>
+          <div class="field"><label for="cfg-clear">Clearance</label><label class="mins"><input type="number" id="cfg-clear" min="0" step="0.5" inputmode="decimal" data-f="clearMins" value="${esc(c.clearMins)}"> min before</label></div>
+        </div>
+        <p class="hint" id="cfg-sched" style="margin:0">${esc(schedHint())}</p>
+        <label class="check"><input type="checkbox" id="cfg-houseon" data-f="houseOn" ${c.houseOn?"checked":""}><span>Log house open<small>Adds a House open cue before Act 1.</small></span></label>
+        <label class="check"><input type="checkbox" id="cfg-clearon" data-f="clearOn" ${c.clearOn?"checked":""}><span>Log clearance before each act<small>Adds a Clearance cue in the pre-show and in each interval. In an interval it's due that many minutes before the interval's planned end.</small></span></label>
       </div>
       <div class="card stack">
         <h2>Show structure</h2>
@@ -635,10 +770,12 @@ document.addEventListener("click",ev=>{
       if(S.config.confirm&&!armed){armed=true;renderControls();clearTimeout(armT);armT=setTimeout(()=>{armed=false;renderControls();},3000);return;}
       armed=false;clearTimeout(armT);cue();return;
     case "stopbtn":toggleStop();return;
+    case "skip":armed=false;clearTimeout(armT);skip();return;
     case "undo":undo();return;
     case "copyrun":copyText(report(currentEntry(),S.config.round),b);return;
     case "saverun":{
-      const R=S.run;S.history.unshift({id:Date.now().toString(36),showName:S.config.showName,date:R.date,upPlanned:R.upPlanned,structure:R.structure,segs:R.segs,stops:R.stops});
+      const R=S.run;S.history.unshift({id:Date.now().toString(36),showName:S.config.showName,date:R.date,upPlanned:R.upPlanned,structure:R.structure,segs:R.segs,stops:R.stops,
+        house:R.house,clear:R.clear||{},houseOn:!!R.houseOn,clearOn:!!R.clearOn,houseMins:R.houseMins,clearMins:R.clearMins});
       S.run=freshRun();S.undo=[];save();renderControls();tick();wake();location.hash="history";return;}
     case "discard":
       if(!discardArmed){discardArmed=true;renderControls();clearTimeout(discardT);discardT=setTimeout(()=>{discardArmed=false;renderControls();},3000);return;}
@@ -678,6 +815,7 @@ function onField(ev){
   save();
   if(path==="showName")$("#showtitle").textContent=val||"Untitled show";
   if(path==="confirm")renderControls();
+  if(["upTime","houseMins","clearMins","houseOn","clearOn"].includes(path)){const h=$("#cfg-sched");if(h)h.textContent=schedHint();renderControls();}
   tick();
 }
 document.addEventListener("input",onField);
